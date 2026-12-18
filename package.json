@@ -1,0 +1,1 @@
+{"dependencies":{"@whiskeysockets/baileys":"^7.2.3","express":"^4.19.2","pino":"^9.0.0"},"description":"AhyMart WhatsApp verification bot — customer er pathano code AhyMart API te forward kore","engines":{"node":">=18"},"license":"ISC","main":"bot.js","name":"ahymart-verify-bot","scripts":{"start":"node bot.js"},"version":"1.0.0"}
