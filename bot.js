@@ -16,6 +16,7 @@
  */
 
 const fs = require('fs');
+const crypto = require('crypto');
 const path = require('path');
 const express = require('express');
 const pino = require('pino');
@@ -39,6 +40,11 @@ const VERIFY_WA_NUMBER = (process.env.VERIFY_WA_NUMBER || '8801XXXXXXXXX').repla
 const SUPABASE_URL = (process.env.SUPABASE_URL || '').replace(/\/+$/, '');
 const SUPABASE_SERVICE_KEY = process.env.SUPABASE_SERVICE_KEY || '';
 const USE_SUPABASE = Boolean(SUPABASE_URL && SUPABASE_SERVICE_KEY);
+const CF_ACCOUNT_ID = process.env.CF_ACCOUNT_ID || '';
+const CF_D1_ID = process.env.CF_D1_ID || '';
+const CF_API_TOKEN = process.env.CF_API_TOKEN || '';
+const USE_D1 = Boolean(CF_ACCOUNT_ID && CF_D1_ID && CF_API_TOKEN);
+const USE_REMOTE = USE_D1 || USE_SUPABASE;
 
 const AUTH_DIR = path.join(__dirname, 'auth');
 const AUTH_PREFIX = 'verify:';
@@ -51,9 +57,30 @@ let starting = false;
 let lastPairRequestAt = 0;
 
 // ---------------------------------------------------------------------------
-// Supabase wa_auth sync (prefix: verify:)
-// Table schema: wa_auth(name text primary key, data text)
+// wa_auth sync (prefix: verify:) — Cloudflare D1 primary, Supabase fallback
+// Table schema: wa_auth(name text primary key, data text, updated_at)
+// Sudhu bodlano file upload hoy (hash compare), tai limit kom khay.
 // ---------------------------------------------------------------------------
+const authHashes = new Map();
+const hashData = (d) => crypto.createHash('sha256').update(d).digest('hex');
+
+async function d1Query(sql, params) {
+  const r = await fetch(
+    'https://api.cloudflare.com/client/v4/accounts/' + CF_ACCOUNT_ID +
+      '/d1/database/' + CF_D1_ID + '/query',
+    {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + CF_API_TOKEN, 'content-type': 'application/json' },
+      body: JSON.stringify({ sql, params: params || [] }),
+    }
+  );
+  const j = await r.json().catch(() => null);
+  if (!r.ok || !j || !j.success) {
+    throw new Error('D1 HTTP ' + r.status + ' ' + JSON.stringify((j && j.errors) || '').slice(0, 200));
+  }
+  return (j.result && j.result[0] && j.result[0].results) || [];
+}
+
 function sbHeaders(extra) {
   return Object.assign(
     {
@@ -65,20 +92,28 @@ function sbHeaders(extra) {
 }
 
 async function sbSyncDown() {
-  if (!USE_SUPABASE) return;
+  if (!USE_REMOTE) return;
   try {
     const rows = [];
     let offset = 0;
     while (true) {
-      const url =
-        SUPABASE_URL +
-        '/rest/v1/wa_auth?select=name,data&order=name&limit=1000&offset=' +
-        offset +
-        '&name=like.' +
-        encodeURIComponent(AUTH_PREFIX + '%');
-      const r = await fetch(url, { headers: sbHeaders() });
-      if (!r.ok) throw new Error('Supabase download HTTP ' + r.status);
-      const page = await r.json();
+      let page;
+      if (USE_D1) {
+        page = await d1Query(
+          'SELECT name,data FROM wa_auth WHERE name LIKE ? ORDER BY name LIMIT 1000 OFFSET ?',
+          [AUTH_PREFIX + '%', offset]
+        );
+      } else {
+        const url =
+          SUPABASE_URL +
+          '/rest/v1/wa_auth?select=name,data&order=name&limit=1000&offset=' +
+          offset +
+          '&name=like.' +
+          encodeURIComponent(AUTH_PREFIX + '%');
+        const r = await fetch(url, { headers: sbHeaders() });
+        if (!r.ok) throw new Error('Supabase download HTTP ' + r.status);
+        page = await r.json();
+      }
       if (!Array.isArray(page) || page.length === 0) break;
       rows.push.apply(rows, page);
       if (page.length < 1000) break;
@@ -89,17 +124,18 @@ async function sbSyncDown() {
       let written = 0;
       for (const row of rows) {
         const fileName = String(row.name || '').slice(AUTH_PREFIX.length);
-        // Path traversal theke banchte sudhu safe file name allow kori
         if (!fileName || fileName.includes('/') || fileName.includes('\\') || fileName.includes('..')) continue;
-        fs.writeFileSync(path.join(AUTH_DIR, fileName), String(row.data || ''));
+        const data = String(row.data || '');
+        fs.writeFileSync(path.join(AUTH_DIR, fileName), data);
+        authHashes.set(fileName, hashData(data));
         written++;
       }
-      console.log('[auth] Supabase theke', written, 'ta file download holo (prefix ' + AUTH_PREFIX + ')');
+      console.log('[auth]', USE_D1 ? 'D1' : 'Supabase', 'theke', written, 'ta file download holo (prefix ' + AUTH_PREFIX + ')');
     } else {
-      console.log('[auth] Supabase e ager auth nai, notun pairing lagbe');
+      console.log('[auth] ager auth nai, notun pairing lagbe');
     }
   } catch (e) {
-    console.log('[auth] Supabase download error:', e.message);
+    console.log('[auth] download error:', e.message);
   }
 }
 
@@ -108,32 +144,47 @@ let syncUpPending = false;
 let syncUpTimer = null;
 
 async function sbSyncUp() {
-  if (!USE_SUPABASE || !fs.existsSync(AUTH_DIR)) return;
+  if (!USE_REMOTE || !fs.existsSync(AUTH_DIR)) return;
   if (syncUpInFlight) {
     syncUpPending = true;
     return;
   }
   syncUpInFlight = true;
   try {
-    const payload = [];
+    const changed = [];
     for (const f of fs.readdirSync(AUTH_DIR)) {
       const full = path.join(AUTH_DIR, f);
       if (!fs.statSync(full).isFile()) continue;
-      payload.push({ name: AUTH_PREFIX + f, data: fs.readFileSync(full, 'utf8') });
+      const data = fs.readFileSync(full, 'utf8');
+      const h = hashData(data);
+      if (authHashes.get(f) !== h) changed.push({ name: AUTH_PREFIX + f, file: f, data, h });
     }
-    if (!payload.length) return;
-    const r = await fetch(SUPABASE_URL + '/rest/v1/wa_auth', {
-      method: 'POST',
-      headers: sbHeaders({
-        'content-type': 'application/json',
-        Prefer: 'resolution=merge-duplicates,return=minimal',
-      }),
-      body: JSON.stringify(payload),
-    });
-    if (!r.ok) throw new Error('Supabase upload HTTP ' + r.status + ' ' + (await r.text()).slice(0, 200));
-    console.log('[auth] Supabase e', payload.length, 'ta file save holo');
+    if (!changed.length) return;
+    if (USE_D1) {
+      for (let i = 0; i < changed.length; i += 25) {
+        const chunk = changed.slice(i, i + 25);
+        await d1Query(
+          'INSERT INTO wa_auth(name,data,updated_at) VALUES ' +
+            chunk.map(() => "(?,?,datetime('now'))").join(',') +
+            ' ON CONFLICT(name) DO UPDATE SET data=excluded.data,updated_at=excluded.updated_at',
+          chunk.flatMap((c) => [c.name, c.data])
+        );
+      }
+    } else {
+      const r = await fetch(SUPABASE_URL + '/rest/v1/wa_auth', {
+        method: 'POST',
+        headers: sbHeaders({
+          'content-type': 'application/json',
+          Prefer: 'resolution=merge-duplicates,return=minimal',
+        }),
+        body: JSON.stringify(changed.map((c) => ({ name: c.name, data: c.data }))),
+      });
+      if (!r.ok) throw new Error('Supabase upload HTTP ' + r.status + ' ' + (await r.text()).slice(0, 200));
+    }
+    for (const c of changed) authHashes.set(c.file, c.h);
+    console.log('[auth]', USE_D1 ? 'D1' : 'Supabase', 'e', changed.length, 'ta bodlano file save holo');
   } catch (e) {
-    console.log('[auth] Supabase upload error:', e.message);
+    console.log('[auth] upload error:', e.message);
   } finally {
     syncUpInFlight = false;
     if (syncUpPending) {
@@ -144,7 +195,7 @@ async function sbSyncUp() {
 }
 
 function scheduleSyncUp(delayMs) {
-  if (!USE_SUPABASE) return;
+  if (!USE_REMOTE) return;
   if (syncUpTimer) clearTimeout(syncUpTimer);
   syncUpTimer = setTimeout(() => {
     syncUpTimer = null;
@@ -280,7 +331,7 @@ function healthPayload() {
     service: 'ahymart-verify-bot',
     status: status,
     registered: registered,
-    authStorage: USE_SUPABASE ? 'supabase:wa_auth (verify: prefix)' : 'local ./auth folder',
+    authStorage: USE_D1 ? 'cloudflare-d1:wa_auth (verify: prefix)' : USE_SUPABASE ? 'supabase:wa_auth (verify: prefix)' : 'local ./auth folder',
     secretConfigured: Boolean(VERIFY_BOT_SECRET),
     numberConfigured: isValidNumber(VERIFY_WA_NUMBER),
   };
@@ -309,7 +360,7 @@ async function start() {
   if (starting) return;
   starting = true;
   try {
-    if (USE_SUPABASE && !authDownloaded) {
+    if (USE_REMOTE && !authDownloaded) {
       await sbSyncDown(); // sudhu prothom bar; reconnect e local file e notun
       authDownloaded = true;
     }
@@ -420,7 +471,7 @@ async function start() {
   }
 }
 
-// Majhe majhe auth Supabase e save kore rakhi (creds.update charao key bodlay)
+// Majhe majhe auth remote e save kore rakhi (sudhu bodlano file) (creds.update charao key bodlay)
 setInterval(() => scheduleSyncUp(0), 60000);
 
 if (!VERIFY_BOT_SECRET) {
@@ -428,7 +479,7 @@ if (!VERIFY_BOT_SECRET) {
 }
 console.log(
   '[config] auth storage:',
-  USE_SUPABASE ? 'Supabase wa_auth (verify: prefix)' : 'local ./auth folder (SUPABASE_URL/SUPABASE_SERVICE_KEY nai)'
+  USE_D1 ? 'Cloudflare D1 wa_auth (verify: prefix)' : USE_SUPABASE ? 'Supabase wa_auth (verify: prefix)' : 'local ./auth folder (CF/Supabase env nai)'
 );
 
 start().catch((e) => {
